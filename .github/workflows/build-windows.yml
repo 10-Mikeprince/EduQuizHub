@@ -1,1 +1,35 @@
 
+name: Build EduQuizHub for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Windows app
+        run: npx electron-builder --win --x64
+
+      - name: Upload Windows files
+        uses: actions/upload-artifact@v4
+        with:
+          name: EduQuizHub-Windows
+          path: dist/
+          if-no-files-found: error
+          
