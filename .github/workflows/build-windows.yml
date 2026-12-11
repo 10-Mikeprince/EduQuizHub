@@ -1,4 +1,3 @@
-
 name: Build EduQuizHub Windows EXE
 
 on:
@@ -58,6 +57,7 @@ jobs:
             "build": {
               "appId": "com.eduquizhub.desktop",
               "productName": "EduQuizHub",
+              "asar": false,
               "directories": {
                 "output": "dist"
               },
@@ -85,10 +85,22 @@ jobs:
           '@ | Set-Content -Encoding UTF8 package.json
 
           @'
-          const { app, BrowserWindow } = require('electron');
+          const { app, BrowserWindow, dialog } = require('electron');
           const path = require('path');
+          const fs = require('fs');
 
           function createWindow() {
+            const htmlPath = path.join(__dirname, 'index.html');
+
+            if (!fs.existsSync(htmlPath)) {
+              dialog.showErrorBox(
+                'EduQuizHub loading error',
+                'The application index.html file could not be found.'
+              );
+              app.quit();
+              return;
+            }
+
             const win = new BrowserWindow({
               width: 1440,
               height: 900,
@@ -103,7 +115,24 @@ jobs:
               }
             });
 
-            win.loadFile(path.join(__dirname, 'index.html'));
+            win.webContents.on(
+              'did-fail-load',
+              (_event, errorCode, errorDescription, validatedURL) => {
+                console.error('Page loading failed:', {
+                  errorCode,
+                  errorDescription,
+                  validatedURL
+                });
+              }
+            );
+
+            win.loadFile(htmlPath).catch((error) => {
+              console.error('Unable to open EduQuizHub:', error);
+              dialog.showErrorBox(
+                'EduQuizHub loading error',
+                error.message
+              );
+            });
           }
 
           app.whenReady().then(() => {
