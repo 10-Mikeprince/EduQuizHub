@@ -1,0 +1,229 @@
+name: Build EduQuizHub Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'index.html'
+      - 'assets/eduquizhub.ico'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check HTML file
+        shell: pwsh
+        run: |
+          if (!(Test-Path "index.html")) {
+            throw "index.html was not found in the repository root. Upload the EduQuizHub HTML file and name it exactly index.html."
+          }
+          if (!(Test-Path "assets/eduquizhub.ico")) {
+            throw "assets/eduquizhub.ico was not found. Upload the EduQuizHub Windows icon to the assets folder."
+          }
+
+      - name: Prepare a clean Electron application
+        shell: pwsh
+        run: |
+          if (Test-Path "app") {
+            Remove-Item "app" -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Force -Path app | Out-Null
+          New-Item -ItemType Directory -Force -Path "app/assets" | Out-Null
+          Copy-Item "index.html" "app/index.html"
+          Copy-Item "assets/eduquizhub.ico" "app/assets/eduquizhub.ico"
+
+          Set-Location app
+
+          @'
+          {
+            "name": "eduquizhub",
+            "version": "1.0.2",
+            "description": "EduQuizHub Mathematics Quiz Application",
+            "main": "main.cjs",
+            "author": "EduQuizHub",
+            "scripts": {
+              "build": "electron-builder --win nsis --x64"
+            },
+            "devDependencies": {
+              "electron": "^39.0.0",
+              "electron-builder": "^26.0.12"
+            },
+            "build": {
+              "appId": "com.eduquizhub.desktop",
+              "productName": "EduQuizHub",
+              "asar": false,
+              "directories": {
+                "output": "dist"
+              },
+              "files": [
+                "main.cjs",
+                "index.html",
+                "assets/eduquizhub.ico",
+                "package.json"
+              ],
+              "win": {
+                "icon": "assets/eduquizhub.ico",
+                "target": [
+                  {
+                    "target": "nsis",
+                    "arch": ["x64"]
+                  }
+                ]
+              },
+              "nsis": {
+                "oneClick": false,
+                "allowToChangeInstallationDirectory": true,
+                "createDesktopShortcut": true,
+                "createStartMenuShortcut": true
+              }
+            }
+          }
+          '@ | Set-Content -Encoding UTF8 package.json
+
+          @'
+          const { app, BrowserWindow, dialog } = require('electron');
+          const path = require('path');
+          const fs = require('fs');
+
+          let mainWindow;
+
+          function showLoadError(title, message) {
+            dialog.showErrorBox(title, String(message || 'Unknown loading error'));
+          }
+
+          function createWindow() {
+            const htmlPath = path.join(__dirname, 'index.html');
+
+            if (!fs.existsSync(htmlPath)) {
+              showLoadError(
+                'EduQuizHub file missing',
+                `The application could not find:\n${htmlPath}`
+              );
+              app.quit();
+              return;
+            }
+
+            mainWindow = new BrowserWindow({
+              width: 1440,
+              height: 900,
+              minWidth: 900,
+              minHeight: 600,
+              autoHideMenuBar: true,
+              backgroundColor: '#061329',
+              webPreferences: {
+                nodeIntegration: false,
+                contextIsolation: true,
+                sandbox: true
+              }
+            });
+
+            mainWindow.webContents.on(
+              'did-fail-load',
+              (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+                if (!isMainFrame) return;
+
+                const details =
+                  `Error: ${errorCode}\n` +
+                  `Description: ${errorDescription}\n` +
+                  `URL: ${validatedURL}\n\n` +
+                  'Please send a screenshot of this message.';
+
+                console.error('EduQuizHub page loading failed:', details);
+                showLoadError('EduQuizHub could not load', details);
+              }
+            );
+
+            mainWindow.webContents.on('render-process-gone', (_event, details) => {
+              const message =
+                `The EduQuizHub page process stopped.\n` +
+                `Reason: ${details.reason}\n` +
+                `Exit code: ${details.exitCode}`;
+
+              console.error(message);
+              showLoadError('EduQuizHub stopped unexpectedly', message);
+            });
+
+            mainWindow.webContents.on('console-message', (_event, details) => {
+              if (details.level >= 2) {
+                console.error(
+                  `Renderer console error at line ${details.lineNumber}: ${details.message}`
+                );
+              }
+            });
+
+            mainWindow.loadFile(htmlPath).catch((error) => {
+              console.error('Unable to open EduQuizHub:', error);
+              showLoadError('EduQuizHub loading error', error.stack || error.message);
+            });
+
+            mainWindow.on('closed', () => {
+              mainWindow = null;
+            });
+          }
+
+          app.whenReady().then(() => {
+            createWindow();
+
+            app.on('activate', () => {
+              if (BrowserWindow.getAllWindows().length === 0) {
+                createWindow();
+              }
+            });
+          });
+
+          app.on('window-all-closed', () => {
+            if (process.platform !== 'darwin') {
+              app.quit();
+            }
+          });
+          '@ | Set-Content -Encoding UTF8 main.cjs
+
+      - name: Install Electron dependencies
+        working-directory: app
+        run: npm install
+
+      - name: Build Windows installer
+        working-directory: app
+        run: npm run build
+
+      - name: Verify unpacked application files
+        shell: pwsh
+        run: |
+          $html = "app/dist/win-unpacked/resources/app/index.html"
+          $asar = "app/dist/win-unpacked/resources/app.asar"
+
+          if (!(Test-Path $html)) {
+            throw "The unpacked application HTML is missing: $html. The installer will not be published."
+          }
+
+          if (Test-Path $asar) {
+            throw "An app.asar file was created even though asar:false is configured. The installer will not be published."
+          }
+
+          Write-Host "Verified: packaged index.html exists."
+          Write-Host "Verified: app.asar was not created."
+          Get-Item $html | Select-Object FullName, Length
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: EduQuizHub-Windows-Installer-v1.0.2-${{ github.run_number }}
+          path: app/dist/*.exe
+          if-no-files-found: error
+          retention-days: 30
