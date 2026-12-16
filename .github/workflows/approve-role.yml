@@ -1,0 +1,113 @@
+name: Approve EduQuizHub Account
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_uid:
+        description: 'Firebase UID from roleRequests/{uid}'
+        required: true
+        type: string
+      decision:
+        description: 'Approve or reject this request'
+        required: true
+        type: choice
+        options:
+          - approve
+          - reject
+      rejection_reason:
+        description: 'Optional reason when rejecting'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  review-account:
+    # Configure a GitHub Environment named role-approval with required reviewers.
+    environment: role-approval
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Firebase Admin SDK
+        run: npm install --no-save firebase-admin
+
+      - name: Review role request and assign trusted role
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          REQUEST_UID: ${{ inputs.request_uid }}
+          DECISION: ${{ inputs.decision }}
+          REJECTION_REASON: ${{ inputs.rejection_reason }}
+        run: |
+          node <<'NODE'
+          const admin = require('firebase-admin');
+
+          async function main() {
+            if (!process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+              throw new Error('Missing FIREBASE_SERVICE_ACCOUNT_JSON repository secret.');
+            }
+            const uid = (process.env.REQUEST_UID || '').trim();
+            const decision = process.env.DECISION;
+            if (!uid || uid.length > 128 || /[\/#\[\]?]/.test(uid)) {
+              throw new Error('A valid Firebase UID is required.');
+            }
+            if (!['approve', 'reject'].includes(decision)) {
+              throw new Error('Decision must be approve or reject.');
+            }
+
+            const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+            admin.initializeApp({
+              credential: admin.credential.cert(serviceAccount),
+              projectId: 'eduquizhub-a9b98'
+            });
+            const db = admin.firestore();
+            const requestRef = db.collection('roleRequests').doc(uid);
+            const snap = await requestRef.get();
+            if (!snap.exists) throw new Error('No role request exists for that UID.');
+            const request = snap.data();
+            if (request.status !== 'pending') {
+              throw new Error(`Request is not pending (current status: ${request.status}).`);
+            }
+            if (!['teacher', 'schooladmin'].includes(request.requestedRole)) {
+              throw new Error('Only teacher and schooladmin requests can be approved here.');
+            }
+
+            if (decision === 'approve') {
+              const user = await admin.auth().getUser(uid);
+              if (request.email && user.email && request.email.toLowerCase() !== user.email.toLowerCase()) {
+                throw new Error('Request email does not match the Firebase Authentication account.');
+              }
+              const claims = { ...(user.customClaims || {}) };
+              delete claims.superAdmin;
+              delete claims.coordinator;
+              delete claims.schoolAdmin;
+              claims.role = request.requestedRole;
+              await admin.auth().setCustomUserClaims(uid, claims);
+              await requestRef.update({
+                status: 'approved',
+                reviewedBy: 'github-actions',
+                reviewedAt: admin.firestore.FieldValue.serverTimestamp()
+              });
+              console.log(`Approved ${request.requestedRole} account for UID ${uid}. The user must sign out and sign in again, or refresh their ID token, to receive the new claim.`);
+            } else {
+              const reason = (process.env.REJECTION_REASON || '').trim().slice(0, 500);
+              const update = {
+                status: 'rejected',
+                reviewedBy: 'github-actions',
+                reviewedAt: admin.firestore.FieldValue.serverTimestamp()
+              };
+              if (reason) update.rejectionReason = reason;
+              await requestRef.update(update);
+              console.log(`Rejected role request for UID ${uid}.`);
+            }
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
