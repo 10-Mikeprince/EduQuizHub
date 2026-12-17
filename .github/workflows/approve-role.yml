@@ -4,16 +4,25 @@ on:
   workflow_dispatch:
     inputs:
       request_uid:
-        description: 'Firebase UID from roleRequests/{uid}'
+        description: 'Firebase UID for the role request or initial Super Admin account'
         required: true
         type: string
       decision:
-        description: 'Approve or reject this request'
+        description: 'Approve/reject a pending request, or perform the one-time initial Super Admin setup'
         required: true
         type: choice
         options:
           - approve
           - reject
+          - bootstrap_superadmin
+      account_email:
+        description: 'Required for bootstrap_superadmin; must match the Firebase Auth email'
+        required: false
+        type: string
+      bootstrap_confirmation:
+        description: 'For bootstrap only, enter INITIAL_SUPERADMIN_SETUP'
+        required: false
+        type: string
       rejection_reason:
         description: 'Optional reason when rejecting'
         required: false
@@ -24,7 +33,7 @@ permissions:
 
 jobs:
   review-account:
-    # Configure a GitHub Environment named role-approval with required reviewers.
+    # Keep the role-approval environment protected by required reviewers.
     environment: role-approval
     runs-on: ubuntu-latest
     steps:
@@ -36,27 +45,41 @@ jobs:
       - name: Install Firebase Admin SDK
         run: npm install --no-save firebase-admin
 
-      - name: Review role request and assign trusted role
+      - name: Review request or perform one-time Super Admin bootstrap
         env:
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
           REQUEST_UID: ${{ inputs.request_uid }}
           DECISION: ${{ inputs.decision }}
+          ACCOUNT_EMAIL: ${{ inputs.account_email }}
+          BOOTSTRAP_CONFIRMATION: ${{ inputs.bootstrap_confirmation }}
           REJECTION_REASON: ${{ inputs.rejection_reason }}
         run: |
           node <<'NODE'
           const admin = require('firebase-admin');
 
+          async function listAllUsers() {
+            const users = [];
+            let pageToken;
+            do {
+              const page = await admin.auth().listUsers(1000, pageToken);
+              users.push(...page.users);
+              pageToken = page.pageToken;
+            } while (pageToken);
+            return users;
+          }
+
           async function main() {
             if (!process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-              throw new Error('Missing FIREBASE_SERVICE_ACCOUNT_JSON repository secret.');
+              throw new Error('Missing FIREBASE_SERVICE_ACCOUNT_JSON environment secret.');
             }
+
             const uid = (process.env.REQUEST_UID || '').trim();
             const decision = process.env.DECISION;
             if (!uid || uid.length > 128 || /[\/#\[\]?]/.test(uid)) {
               throw new Error('A valid Firebase UID is required.');
             }
-            if (!['approve', 'reject'].includes(decision)) {
-              throw new Error('Decision must be approve or reject.');
+            if (!['approve', 'reject', 'bootstrap_superadmin'].includes(decision)) {
+              throw new Error('Unsupported decision.');
             }
 
             const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
@@ -64,7 +87,70 @@ jobs:
               credential: admin.credential.cert(serviceAccount),
               projectId: 'eduquizhub-a9b98'
             });
+
+            const auth = admin.auth();
             const db = admin.firestore();
+            const user = await auth.getUser(uid);
+            const existingClaims = user.customClaims || {};
+
+            if (decision === 'bootstrap_superadmin') {
+              const email = (process.env.ACCOUNT_EMAIL || '').trim().toLowerCase();
+              if (process.env.BOOTSTRAP_CONFIRMATION !== 'INITIAL_SUPERADMIN_SETUP') {
+                throw new Error('Bootstrap confirmation text does not match.');
+              }
+              if (!email || !user.email || email !== user.email.toLowerCase()) {
+                throw new Error('The supplied email must exactly match the Firebase Authentication account.');
+              }
+
+              // Refuse bootstrap if any account already has a Super Admin claim.
+              const allUsers = await listAllUsers();
+              const existingSuperAdmins = allUsers.filter(u =>
+                u.customClaims &&
+                (u.customClaims.superAdmin === true || u.customClaims.role === 'superadmin')
+              );
+              if (existingSuperAdmins.length > 0) {
+                throw new Error('A Super Admin already exists. Initial bootstrap is not permitted.');
+              }
+
+              // A transaction makes the bootstrap one-time, even if two runs start together.
+              const lockRef = db.doc('systemConfig/superAdminBootstrap');
+              await db.runTransaction(async tx => {
+                const lock = await tx.get(lockRef);
+                if (lock.exists) {
+                  throw new Error('Initial Super Admin bootstrap has already been claimed or attempted. Contact the repository owner for a manual review.');
+                }
+                tx.create(lockRef, {
+                  status: 'provisioning',
+                  targetUid: uid,
+                  targetEmail: email,
+                  createdBy: 'github-actions',
+                  createdAt: admin.firestore.FieldValue.serverTimestamp()
+                });
+              });
+
+              try {
+                await auth.setCustomUserClaims(uid, {
+                  ...existingClaims,
+                  role: 'superadmin',
+                  superAdmin: true
+                });
+                await lockRef.update({
+                  status: 'complete',
+                  completedAt: admin.firestore.FieldValue.serverTimestamp()
+                });
+              } catch (error) {
+                await lockRef.update({
+                  status: 'failed',
+                  failureNote: 'Claim assignment failed; manual trusted review required.',
+                  failedAt: admin.firestore.FieldValue.serverTimestamp()
+                }).catch(() => {});
+                throw error;
+              }
+
+              console.log(`Initial Super Admin role assigned to ${uid}. The user must sign out and sign in again to refresh the ID token.`);
+              return;
+            }
+
             const requestRef = db.collection('roleRequests').doc(uid);
             const snap = await requestRef.get();
             if (!snap.exists) throw new Error('No role request exists for that UID.');
@@ -77,22 +163,22 @@ jobs:
             }
 
             if (decision === 'approve') {
-              const user = await admin.auth().getUser(uid);
               if (request.email && user.email && request.email.toLowerCase() !== user.email.toLowerCase()) {
                 throw new Error('Request email does not match the Firebase Authentication account.');
               }
-              const claims = { ...(user.customClaims || {}) };
-              delete claims.superAdmin;
-              delete claims.coordinator;
-              delete claims.schoolAdmin;
-              claims.role = request.requestedRole;
-              await admin.auth().setCustomUserClaims(uid, claims);
+              if (existingClaims.superAdmin === true || existingClaims.role === 'superadmin') {
+                throw new Error('Refusing to change an existing Super Admin account through this workflow.');
+              }
+              await auth.setCustomUserClaims(uid, {
+                ...existingClaims,
+                role: request.requestedRole
+              });
               await requestRef.update({
                 status: 'approved',
                 reviewedBy: 'github-actions',
                 reviewedAt: admin.firestore.FieldValue.serverTimestamp()
               });
-              console.log(`Approved ${request.requestedRole} account for UID ${uid}. The user must sign out and sign in again, or refresh their ID token, to receive the new claim.`);
+              console.log(`Approved ${request.requestedRole} account for UID ${uid}. The user must sign out and sign in again, or refresh their ID token.`);
             } else {
               const reason = (process.env.REJECTION_REASON || '').trim().slice(0, 500);
               const update = {
