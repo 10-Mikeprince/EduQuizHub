@@ -1,0 +1,101 @@
+name: EduQuizHub Trusted Account Approval
+on:
+  workflow_dispatch:
+    inputs:
+      uid:
+        description: Firebase Auth UID from the pending request
+        required: true
+        type: string
+      decision:
+        description: Review decision
+        required: true
+        type: choice
+        options: [approve, reject]
+      role:
+        description: Role to grant (schooladmin, teacher, student)
+        required: true
+        type: choice
+        options: [schooladmin, teacher, student]
+      school_id:
+        description: School ID (for the first School Admin, use that admin's Firebase UID)
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    environment: account-approval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install Firebase Admin SDK
+        run: npm install firebase-admin
+      - name: Apply trusted decision
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          UID: ${{ inputs.uid }}
+          DECISION: ${{ inputs.decision }}
+          ROLE: ${{ inputs.role }}
+          SCHOOL_ID: ${{ inputs.school_id }}
+          PROJECT_ID: eduquizhub-a9b98
+        run: |
+          node <<'NODE'
+          const admin = require('firebase-admin');
+          const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+          if (!raw) throw new Error('Missing FIREBASE_SERVICE_ACCOUNT_JSON secret.');
+          const sa = JSON.parse(raw);
+          admin.initializeApp({credential: admin.credential.cert(sa), projectId: process.env.PROJECT_ID});
+          const db = admin.firestore();
+          (async () => {
+            const {UID, DECISION, ROLE, SCHOOL_ID, SCHOOL_NAME} = process.env;
+            if (!/^[A-Za-z0-9_-]{10,150}$/.test(UID)) throw new Error('Invalid Firebase UID.');
+            if (!['approve','reject'].includes(DECISION)) throw new Error('Invalid decision.');
+            if (!['schooladmin','teacher','student'].includes(ROLE)) throw new Error('Invalid role.');
+            const reqRef = db.collection('roleRequests').doc(UID);
+            const schoolReqRef = db.collection('schoolRequests').doc(UID);
+            const [user, reqSnap, schoolReqSnap] = await Promise.all([admin.auth().getUser(UID), reqRef.get(), schoolReqRef.get()]);
+            if (user.customClaims && (user.customClaims.superAdmin === true || user.customClaims.role === 'superadmin')) {
+              throw new Error('Refusing to change an existing Super Admin account.');
+            }
+            if (!reqSnap.exists) throw new Error('No matching role request exists.');
+            const req = reqSnap.data() || {};
+            if (req.status !== 'pending') throw new Error('This role request is not pending or has already been reviewed.');
+            if (req.requestedRole !== ROLE) throw new Error('Selected role does not match the submitted request.');
+            if (ROLE === 'schooladmin') {
+              if (!schoolReqSnap.exists || (schoolReqSnap.data() || {}).status !== 'pending') throw new Error('A pending school registration request is required.');
+              if (!String((schoolReqSnap.data() || {}).schoolName || '').trim()) throw new Error('The school registration has no valid school name.');
+            }
+            if (DECISION === 'approve') {
+              const schoolId = ROLE === 'schooladmin' ? UID : (SCHOOL_ID || req.schoolId || '');
+              if (!schoolId) throw new Error('A school ID is required.');
+              if (ROLE !== 'schooladmin') {
+                if (req.schoolId !== schoolId) throw new Error('The supplied school ID does not match the request.');
+                const schoolSnap = await db.collection('schools').doc(schoolId).get();
+                if (!schoolSnap.exists || schoolSnap.data().status !== 'active') throw new Error('The selected school does not exist or is not active.');
+              }
+              const batch = db.batch();
+              batch.set(db.collection('userRoles').doc(UID), {uid: UID, role: ROLE, schoolId, status: 'approved', approvedAt: admin.firestore.FieldValue.serverTimestamp(), approvedBy: 'github-actions'}, {merge: true});
+              if (ROLE === 'schooladmin') {
+                const sr = schoolReqSnap.data();
+                batch.set(db.collection('schools').doc(schoolId), {schoolId, name: sr.schoolName, adminUid: UID, status: 'active', createdAt: sr.createdAt, approvedAt: admin.firestore.FieldValue.serverTimestamp()}, {merge: true});
+              }
+              if (reqSnap.exists) batch.set(reqRef, {status:'approved', approvedRole:ROLE, schoolId, reviewedAt:admin.firestore.FieldValue.serverTimestamp(), reviewedBy:'github-actions', reviewMethod:'github-actions'}, {merge:true});
+              if (schoolReqSnap.exists) batch.set(schoolReqRef, {status:'approved', schoolId, reviewedAt:admin.firestore.FieldValue.serverTimestamp()}, {merge:true});
+              await batch.commit();
+              // Set trusted claims only after the authoritative Firestore records commit.
+              const claims = {...(user.customClaims || {}), role: ROLE, schoolId};
+              await admin.auth().setCustomUserClaims(UID, claims);
+              console.log(`Approved ${UID} as ${ROLE}; schoolId=${schoolId}. User must sign out and sign in again.`);
+            } else {
+              const batch = db.batch();
+              if (reqSnap.exists) batch.set(reqRef, {status:'rejected', reviewedAt:admin.firestore.FieldValue.serverTimestamp(), reviewedBy:'github-actions', reviewMethod:'github-actions'}, {merge:true});
+              if (schoolReqSnap.exists) batch.set(schoolReqRef, {status:'rejected', reviewedAt:admin.firestore.FieldValue.serverTimestamp()}, {merge:true});
+              await batch.commit();
+              console.log(`Rejected request for ${UID}. No privileged claims were added.`);
+            }
+            await admin.app().delete();
+          })().catch(e => { console.error(e); process.exit(1); });
+          NODE
