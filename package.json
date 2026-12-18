@@ -10,10 +10,15 @@
     "dist": "electron-builder --win",
     "dist:portable": "electron-builder --win portable",
     "dist:installer": "electron-builder --win nsis"
+    "test:rules": "mocha --timeout 10000 tests/firestore.rules.test.js"
   },
   "devDependencies": {
     "electron": "^33.2.0",
     "electron-builder": "^25.1.8"
+    "@firebase/rules-unit-testing": "^4.0.1",
+"firebase": "^11.0.0",
+"firebase-tools": "^13.29.2",
+"mocha": "^10.8.2"
   },
   "build": {
     "appId": "com.eduquizhub.app",
