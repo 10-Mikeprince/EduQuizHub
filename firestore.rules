@@ -1,0 +1,255 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+    function isSuperAdmin() {
+      return signedIn() && (request.auth.token.superAdmin == true || request.auth.token.role == 'superadmin');
+    }
+    function hasRoleRecord() {
+      return signedIn() && exists(/databases/$(database)/documents/userRoles/$(request.auth.uid));
+    }
+    function myRoleRecord() {
+      return get(/databases/$(database)/documents/userRoles/$(request.auth.uid)).data;
+    }
+    function currentSchoolId() {
+      return hasRoleRecord() ? myRoleRecord().schoolId : request.auth.token.schoolId;
+    }
+    function activeSchool(schoolId) {
+      return schoolId is string && schoolId.size() > 0 &&
+        exists(/databases/$(database)/documents/schools/$(schoolId)) &&
+        get(/databases/$(database)/documents/schools/$(schoolId)).data.status == 'active';
+    }
+    function isSchoolAdmin() {
+      return signedIn() && activeSchool(currentSchoolId()) && (
+        request.auth.token.role in ['schooladmin', 'coordinator'] ||
+        (hasRoleRecord() && myRoleRecord().status == 'approved' && myRoleRecord().role in ['schooladmin', 'coordinator'])
+      );
+    }
+    function isTeacher() {
+      return signedIn() && activeSchool(currentSchoolId()) && (request.auth.token.role == 'teacher' ||
+        (hasRoleRecord() && myRoleRecord().status == 'approved' && myRoleRecord().role == 'teacher'));
+    }
+    function isStudent() {
+      return signedIn() && activeSchool(currentSchoolId()) && (request.auth.token.role == 'student' ||
+        (hasRoleRecord() && myRoleRecord().status == 'approved' && myRoleRecord().role == 'student'));
+    }
+    function isStaff() { return isSuperAdmin() || isSchoolAdmin() || isTeacher(); }
+    function owns(uid) { return signedIn() && request.auth.uid == uid; }
+    function sameSchool(data) {
+      return signedIn() && activeSchool(currentSchoolId()) && data.schoolId == currentSchoolId();
+    }
+
+    // Approved school records are created only by the trusted Super Admin workflow.
+    match /schools/{schoolId} {
+      allow get: if true;
+      allow list: if isSuperAdmin();
+      allow create, update, delete: if isSuperAdmin();
+    }
+
+    // Role records are trusted authorization data. School administrators may
+    // approve only teacher/student requests from their own school, using a batch
+    // that also changes the matching request to approved.
+    match /userRoles/{userId} {
+      allow get: if owns(userId) || isSuperAdmin() || (isSchoolAdmin() && sameSchool(resource.data));
+      allow list: if isSuperAdmin();
+      allow create, update: if isSuperAdmin() || (
+        isSchoolAdmin() && userId != request.auth.uid &&
+        request.resource.data.uid == userId &&
+        request.resource.data.keys().hasOnly(['uid','role','schoolId','status','approvedAt','approvedBy']) &&
+        request.resource.data.role in ['teacher','student'] &&
+        request.resource.data.status == 'approved' &&
+        request.resource.data.schoolId == currentSchoolId() &&
+        request.resource.data.approvedBy == request.auth.uid && request.resource.data.approvedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/roleRequests/$(userId)) &&
+        getAfter(/databases/$(database)/documents/roleRequests/$(userId)).data.status == 'approved' &&
+        getAfter(/databases/$(database)/documents/roleRequests/$(userId)).data.approvedRole == request.resource.data.role &&
+        getAfter(/databases/$(database)/documents/roleRequests/$(userId)).data.schoolId == currentSchoolId()
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /roleRequests/{userId} {
+      allow get: if owns(userId) || isSuperAdmin() || (isSchoolAdmin() && sameSchool(resource.data));
+      allow list: if isSuperAdmin() || (isSchoolAdmin() && sameSchool(resource.data));
+      allow create: if owns(userId) &&
+        request.resource.data.keys().hasAll(['uid','email','requestedRole','status','createdAt']) &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.email == request.auth.token.email &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.createdAt == request.time &&
+        (
+          (request.resource.data.requestedRole == 'schooladmin' &&
+            request.resource.data.keys().hasOnly(['uid','email','requestedRole','status','createdAt','schoolName']) &&
+            request.resource.data.schoolName is string && request.resource.data.schoolName.size() > 1 && request.resource.data.schoolName.size() <= 140)
+          ||
+          (request.resource.data.requestedRole in ['teacher','student'] &&
+            request.resource.data.keys().hasOnly(['uid','email','requestedRole','status','createdAt','schoolId']) &&
+            request.resource.data.schoolId is string && request.resource.data.schoolId.size() >= 10 &&
+            activeSchool(request.resource.data.schoolId))
+        );
+      allow update: if isSuperAdmin() || (
+        isSchoolAdmin() && sameSchool(resource.data) &&
+        resource.data.status == 'pending' &&
+        resource.data.requestedRole in ['teacher','student'] &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','reviewedAt','reviewedBy','approvedRole','schoolId']) &&
+        request.resource.data.status in ['approved','rejected'] &&
+        request.resource.data.reviewedBy == request.auth.uid &&
+        request.resource.data.reviewedAt == request.time &&
+        (request.resource.data.status != 'approved' ||
+          (request.resource.data.approvedRole == resource.data.requestedRole && request.resource.data.schoolId == currentSchoolId()))
+      );
+      allow delete: if false;
+    }
+
+    match /schoolRequests/{userId} {
+      allow get: if owns(userId) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if owns(userId) &&
+        request.resource.data.keys().hasAll(['uid','email','schoolName','status','createdAt']) &&
+        request.resource.data.keys().hasOnly(['uid','email','schoolName','status','createdAt']) &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.email == request.auth.token.email &&
+        request.resource.data.schoolName is string && request.resource.data.schoolName.size() > 1 && request.resource.data.schoolName.size() <= 140 &&
+        request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time;
+      allow update, delete: if isSuperAdmin();
+    }
+
+    match /students/{userId} {
+      allow read: if owns(userId) || isSuperAdmin() || (isSchoolAdmin() && sameSchool(resource.data));
+      allow create: if owns(userId) && isStudent() && sameSchool(request.resource.data) &&
+        request.resource.data.uid == userId && request.resource.data.email == request.auth.token.email &&
+        request.resource.data.keys().hasOnly(['uid','email','displayName','className','schoolId','accountType','createdAt','updatedAt']) &&
+        request.resource.data.accountType == 'student' && request.resource.data.updatedAt == request.time;
+      allow update: if owns(userId) && isStudent() && sameSchool(resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','className','updatedAt']) &&
+        request.resource.data.schoolId == resource.data.schoolId && request.resource.data.uid == resource.data.uid &&
+        request.resource.data.email == resource.data.email && request.resource.data.accountType == resource.data.accountType &&
+        request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /teacherProfiles/{userId} {
+      allow read: if owns(userId) || isSuperAdmin() || (isSchoolAdmin() && sameSchool(resource.data));
+      allow create: if owns(userId) && isTeacher() && sameSchool(request.resource.data) &&
+        request.resource.data.uid == userId && request.resource.data.email == request.auth.token.email &&
+        request.resource.data.accountType == 'teacher' &&
+        request.resource.data.keys().hasOnly(['uid','email','displayName','className','schoolId','accountType','createdAt','updatedAt']);
+      allow update: if owns(userId) && isTeacher() && sameSchool(resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','className','updatedAt']) &&
+        request.resource.data.schoolId == resource.data.schoolId && request.resource.data.accountType == resource.data.accountType;
+      allow delete: if false;
+    }
+
+    match /studentData/{userId}/records/{recordId} {
+      allow read: if owns(userId);
+      allow create, update: if owns(userId) &&
+        request.resource.data.keys().hasAll(['key','payload','updatedAt']) &&
+        request.resource.data.keys().hasOnly(['key','payload','updatedAt','updatedAtMs']) &&
+        request.resource.data.key is string && request.resource.data.key.size() <= 120 &&
+        request.resource.data.payload is string && request.resource.data.payload.size() <= 850000 &&
+        request.resource.data.updatedAt == request.time;
+      allow delete: if owns(userId);
+    }
+
+    match /roleUpdates/{updateId} {
+      allow read: if isSuperAdmin() || (sameSchool(resource.data) && (
+        resource.data.authorUid == request.auth.uid ||
+        (isStudent() && resource.data.targetRole in ['all','students']) ||
+        ((isTeacher() || isSchoolAdmin()) && resource.data.targetRole in ['all','teachers'])
+      ));
+      allow create: if signedIn() && (isSuperAdmin() || sameSchool(request.resource.data)) &&
+        request.resource.data.keys().hasAll(['authorUid','authorRole','targetRole','title','message','schoolId','createdAt']) &&
+        request.resource.data.keys().hasOnly(['authorUid','authorRole','targetRole','title','message','schoolId','createdAt']) &&
+        request.resource.data.authorUid == request.auth.uid &&
+        request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 120 &&
+        request.resource.data.message is string && request.resource.data.message.size() > 0 && request.resource.data.message.size() <= 5000 &&
+        request.resource.data.createdAt == request.time &&
+        ((isTeacher() && request.resource.data.authorRole == 'teacher' && request.resource.data.targetRole == 'students') ||
+         (isSchoolAdmin() && request.resource.data.authorRole == 'schooladmin' && request.resource.data.targetRole == 'teachers') ||
+         (isSuperAdmin() && request.resource.data.authorRole == 'superadmin' && request.resource.data.targetRole in ['all','students','teachers']));
+      allow update, delete: if isSuperAdmin();
+    }
+
+    match /eqhClasses/{classId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data);
+      allow create: if isStaff() && sameSchool(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100 &&
+        request.resource.data.subject is string && request.resource.data.subject.size() > 0 && request.resource.data.subject.size() <= 100;
+      allow update, delete: if isSuperAdmin() || (sameSchool(resource.data) && (isSchoolAdmin() || (isTeacher() && resource.data.createdBy == request.auth.uid)));
+    }
+
+    match /eqhAssignments/{assignmentId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data);
+      allow create: if isStaff() && sameSchool(request.resource.data) && request.resource.data.teacherUid == request.auth.uid &&
+        request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 140 &&
+        request.resource.data.subject is string && request.resource.data.subject.size() > 0 && request.resource.data.subject.size() <= 100 &&
+        request.resource.data.instructions is string && request.resource.data.instructions.size() <= 5000;
+      allow update, delete: if isSuperAdmin() || (sameSchool(resource.data) && (isSchoolAdmin() || (isTeacher() && resource.data.teacherUid == request.auth.uid)));
+    }
+
+    match /eqhTeachingResources/{resourceId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data);
+      allow create: if isStaff() && sameSchool(request.resource.data) && request.resource.data.teacherUid == request.auth.uid &&
+        request.resource.data.hosting == 'external-link' && request.resource.data.downloadURL is string &&
+        request.resource.data.downloadURL.matches('https://.*') && request.resource.data.downloadURL.size() <= 2000 &&
+        request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 140 &&
+        request.resource.data.subject is string && request.resource.data.subject.size() > 0 && request.resource.data.subject.size() <= 100 &&
+        request.resource.data.fileType in ['pdf','ppt','doc','image','video','link'];
+      allow update, delete: if isSuperAdmin() || (sameSchool(resource.data) && (isSchoolAdmin() || (isTeacher() && resource.data.teacherUid == request.auth.uid)));
+    }
+
+    match /eqhSubmissions/{submissionId} {
+      allow read: if isSuperAdmin() || (sameSchool(resource.data) && (
+        isSchoolAdmin() || (isStudent() && resource.data.studentUid == request.auth.uid) ||
+        (isTeacher() && exists(/databases/$(database)/documents/eqhAssignments/$(resource.data.assignmentId)) &&
+          get(/databases/$(database)/documents/eqhAssignments/$(resource.data.assignmentId)).data.teacherUid == request.auth.uid)
+      ));
+      allow create: if isStudent() && sameSchool(request.resource.data) && request.resource.data.studentUid == request.auth.uid &&
+        request.resource.data.assignmentId is string &&
+        exists(/databases/$(database)/documents/eqhAssignments/$(request.resource.data.assignmentId)) &&
+        get(/databases/$(database)/documents/eqhAssignments/$(request.resource.data.assignmentId)).data.schoolId == currentSchoolId() &&
+        request.resource.data.response is string && request.resource.data.response.size() > 0 && request.resource.data.response.size() <= 10000 &&
+        request.resource.data.status == 'submitted' && request.resource.data.submittedAt == request.time &&
+        !('score' in request.resource.data) && !('feedback' in request.resource.data);
+      allow update: if isSuperAdmin() || (sameSchool(resource.data) && isSchoolAdmin()) ||
+        (isTeacher() && sameSchool(resource.data) &&
+          exists(/databases/$(database)/documents/eqhAssignments/$(resource.data.assignmentId)) &&
+          get(/databases/$(database)/documents/eqhAssignments/$(resource.data.assignmentId)).data.teacherUid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['score','feedback','markedBy','markedByRole','markedAt','status']) &&
+          request.resource.data.markedBy == request.auth.uid && request.resource.data.markedByRole == 'teacher' &&
+          request.resource.data.status == 'marked' && request.resource.data.markedAt == request.time &&
+          (!('score' in request.resource.data) || (request.resource.data.score is number && request.resource.data.score >= 0 && request.resource.data.score <= 100)) &&
+          (!('feedback' in request.resource.data) || (request.resource.data.feedback is string && request.resource.data.feedback.size() <= 5000)));
+      allow delete: if isSuperAdmin() || (isSchoolAdmin() && sameSchool(resource.data));
+    }
+
+    match /eqhAttendance/{attendanceId} {
+      allow read: if isSuperAdmin() || (sameSchool(resource.data) && (
+        isSchoolAdmin() || (isTeacher() && resource.data.markedBy == request.auth.uid) ||
+        (isStudent() && resource.data.studentUid == request.auth.uid)
+      ));
+      allow create: if isStaff() && sameSchool(request.resource.data) &&
+        request.resource.data.markedBy == request.auth.uid && request.resource.data.studentUid is string &&
+        request.resource.data.studentName is string && request.resource.data.className is string &&
+        request.resource.data.date is string && request.resource.data.status in ['Present','Late','Absent','Excused'] &&
+        request.resource.data.markedAt == request.time;
+      allow update, delete: if isSuperAdmin() || (isSchoolAdmin() && sameSchool(resource.data)) ||
+        (isTeacher() && sameSchool(resource.data) && resource.data.markedBy == request.auth.uid);
+    }
+
+    match /eqhTimetables/{slotId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data);
+      allow create: if isStaff() && sameSchool(request.resource.data) && request.resource.data.teacherUid == request.auth.uid &&
+        request.resource.data.className is string && request.resource.data.subject is string &&
+        request.resource.data.startTime is string && request.resource.data.endTime is string &&
+        request.resource.data.endTime > request.resource.data.startTime;
+      allow update, delete: if isSuperAdmin() || (sameSchool(resource.data) && (isSchoolAdmin() || (isTeacher() && resource.data.teacherUid == request.auth.uid)));
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}
