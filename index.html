@@ -6075,6 +6075,11 @@ document.addEventListener('DOMContentLoaded',()=>{const b=document.getElementByI
        if(roleSnap.exists){const roleData=roleSnap.data()||{};if(roleData.status==='approved'&&['schooladmin','coordinator','teacher','student'].includes(roleData.role)){eqhRole=roleData.role;eqhSchoolId=String(roleData.schoolId||'');return eqhRole;}}
        const requestSnap=await db.collection('roleRequests').doc(user.uid).get();
        if(requestSnap.exists&&(requestSnap.data()||{}).status==='pending'){eqhRole='pending';eqhSchoolId=String((requestSnap.data()||{}).schoolId||'');return eqhRole;}
+       // A School Admin registration writes schoolRequests before roleRequests.
+       // If the second write failed, still show a pending state rather than
+       // incorrectly presenting the new account as a Student.
+       const schoolRequestSnap=await db.collection('schoolRequests').doc(user.uid).get();
+       if(schoolRequestSnap.exists&&(schoolRequestSnap.data()||{}).status==='pending'){eqhRole='pending';eqhSchoolId='';return eqhRole;}
      }catch(e){console.warn('EduQuizHub role record could not be loaded.',e);}
    }
    eqhRole=claimRole;
@@ -6937,7 +6942,7 @@ document.addEventListener('DOMContentLoaded',()=>{const b=document.getElementByI
    if(role==='superadmin'){
      addCard('Platform control','Manage global configuration, account security, roles and platform-wide settings.',[{label:'Open Main Settings',run:openSettings}]);
      addCard('Announcements','Review updates and publish notices to permitted account groups.',[{label:'View & Publish Updates',run:()=>openUpdates(true)}]);
-     addCard('Account approvals','Teacher and Coordinator role requests are approved through the protected GitHub Actions workflow. This dashboard does not grant roles.',[{label:'Open GitHub Approval Workflow',run:()=>window.open('https://github.com/10-Mikeprince/EduQuizHub/actions/workflows/account-approval.yml','_blank','noopener'),secondary:true}]);
+     addCard('Account approvals','New School Administrator requests and exceptional role provisioning are approved through the protected GitHub Actions workflow. School Administrators approve Teachers and Students in their own school. This dashboard does not grant roles.',[{label:'Open GitHub Approval Workflow',run:()=>window.open('https://github.com/10-Mikeprince/EduQuizHub/actions/workflows/account-approval.yml','_blank','noopener'),secondary:true}]);
      addCard('System oversight','Review platform access, protect role assignments and keep the published Firestore rules aligned with the features in use.',[]);
      addCard('Account profile','Check the signed-in administrator identity and update the display name stored on the account.',[{label:'Open Account & Profile',run:()=>openSettings('Account')}]);
      addCard('Quiz configuration','Review quiz questions, timing, scoring, appearance and the teaching tools available in Settings.',[{label:'Open Quiz Settings',run:openSettings,secondary:true}]);
