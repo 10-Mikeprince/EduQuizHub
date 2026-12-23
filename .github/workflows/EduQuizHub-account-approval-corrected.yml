@@ -1,0 +1,246 @@
+name: EduQuizHub Trusted Account Approval
+
+on:
+  workflow_dispatch:
+    inputs:
+      uid:
+        description: Firebase Authentication UID of the account
+        required: true
+        type: string
+      decision:
+        description: Review decision
+        required: true
+        type: choice
+        options:
+          - approve
+          - reject
+      role:
+        description: Role to grant
+        required: true
+        type: choice
+        options:
+          - schooladmin
+          - teacher
+          - student
+      school_id:
+        description: Existing School ID for a Teacher or Student; leave blank for a new School Admin
+        required: false
+        type: string
+      school_name:
+        description: Exact school name; required for a School Admin
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    environment: role-approval
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Install the Admin SDK in the runner's temporary directory.
+      # This deliberately avoids reading the app's package.json.
+      - name: Install Firebase Admin SDK
+        run: npm install --prefix "$RUNNER_TEMP/approval-tools" --no-save firebase-admin
+
+      - name: Apply trusted decision
+        env:
+          NODE_PATH: ${{ runner.temp }}/approval-tools/node_modules
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          UID: ${{ inputs.uid }}
+          DECISION: ${{ inputs.decision }}
+          ROLE: ${{ inputs.role }}
+          SCHOOL_ID: ${{ inputs.school_id }}
+          SCHOOL_NAME: ${{ inputs.school_name }}
+          PROJECT_ID: eduquizhub-a9b98
+        run: |
+          node <<'NODE'
+          const admin = require('firebase-admin');
+
+          async function main() {
+            const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+            if (!raw) throw new Error('Missing FIREBASE_SERVICE_ACCOUNT_JSON secret in the role-approval environment.');
+
+            const serviceAccount = JSON.parse(raw);
+            admin.initializeApp({
+              credential: admin.credential.cert(serviceAccount),
+              projectId: process.env.PROJECT_ID
+            });
+
+            try {
+              const db = admin.firestore();
+              const UID = String(process.env.UID || '').trim();
+              const DECISION = String(process.env.DECISION || '').trim();
+              const ROLE = String(process.env.ROLE || '').trim();
+              const SCHOOL_ID = String(process.env.SCHOOL_ID || '').trim();
+              const SCHOOL_NAME = String(process.env.SCHOOL_NAME || '').trim();
+
+              if (!/^[A-Za-z0-9_-]{10,150}$/.test(UID)) throw new Error('Invalid Firebase Authentication UID.');
+              if (!['approve', 'reject'].includes(DECISION)) throw new Error('Invalid decision.');
+              if (!['schooladmin', 'teacher', 'student'].includes(ROLE)) throw new Error('Invalid role.');
+              if (ROLE === 'schooladmin' && !SCHOOL_NAME) throw new Error('Enter the exact school name for School Admin approval.');
+
+              const user = await admin.auth().getUser(UID);
+              const claims = user.customClaims || {};
+              if (claims.superAdmin === true || claims.role === 'superadmin') {
+                throw new Error('Refusing to change an existing Super Admin account.');
+              }
+
+              const roleRef = db.collection('userRoles').doc(UID);
+              const requestRef = db.collection('roleRequests').doc(UID);
+              const schoolRequestRef = db.collection('schoolRequests').doc(UID);
+
+              const [roleSnap, requestSnap, schoolRequestSnap] = await Promise.all([
+                roleRef.get(),
+                requestRef.get(),
+                schoolRequestRef.get()
+              ]);
+
+              const existingRole = roleSnap.exists ? (roleSnap.data() || {}) : null;
+              if (existingRole && existingRole.status === 'approved' && existingRole.role !== ROLE) {
+                throw new Error(`This account already has an approved role (${existingRole.role}); refusing to overwrite it.`);
+              }
+
+              let request = requestSnap.exists ? (requestSnap.data() || {}) : null;
+              let schoolRequest = schoolRequestSnap.exists ? (schoolRequestSnap.data() || {}) : null;
+
+              if (ROLE === 'schooladmin') {
+                // Older signup attempts may have created the Firebase Auth user
+                // but failed before either Firestore request document was saved.
+                if (request && request.requestedRole !== 'schooladmin') {
+                  throw new Error('The existing role request is not for schooladmin.');
+                }
+                if (schoolRequest && schoolRequest.schoolName &&
+                    schoolRequest.schoolName.trim() !== SCHOOL_NAME) {
+                  throw new Error('The entered school name does not match the saved school request.');
+                }
+                if (request && request.status && !['pending', 'approved'].includes(request.status)) {
+                  throw new Error('The School Admin role request is not pending.');
+                }
+                if (schoolRequest && schoolRequest.status && !['pending', 'approved'].includes(schoolRequest.status)) {
+                  throw new Error('The school registration request is not pending.');
+                }
+              } else {
+                if (!requestSnap.exists) throw new Error('No role request exists for this UID. Teacher and Student accounts must register through the app first.');
+                if (request.status !== 'pending') throw new Error('This role request is not pending or has already been reviewed.');
+                if (request.requestedRole !== ROLE) throw new Error('Selected role does not match the submitted request.');
+              }
+
+              if (DECISION === 'reject') {
+                if (!requestSnap.exists && !schoolRequestSnap.exists) {
+                  throw new Error('No saved request exists to reject.');
+                }
+                const batch = db.batch();
+                if (requestSnap.exists) {
+                  batch.set(requestRef, {
+                    status: 'rejected',
+                    reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    reviewedBy: 'github-actions',
+                    reviewMethod: 'github-actions'
+                  }, { merge: true });
+                }
+                if (schoolRequestSnap.exists) {
+                  batch.set(schoolRequestRef, {
+                    status: 'rejected',
+                    reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    reviewedBy: 'github-actions'
+                  }, { merge: true });
+                }
+                await batch.commit();
+                console.log(`Rejected request for ${UID}. No privileged claims were added.`);
+                return;
+              }
+
+              const schoolId = ROLE === 'schooladmin' ? UID : (SCHOOL_ID || request.schoolId || '');
+              if (!schoolId) throw new Error('A School ID is required for Teacher or Student approval.');
+
+              if (ROLE !== 'schooladmin') {
+                if (request.schoolId !== schoolId) throw new Error('The supplied School ID does not match the role request.');
+                const schoolSnap = await db.collection('schools').doc(schoolId).get();
+                if (!schoolSnap.exists || schoolSnap.data().status !== 'active') {
+                  throw new Error('The selected school does not exist or is not active.');
+                }
+              }
+
+              const batch = db.batch();
+              const now = admin.firestore.FieldValue.serverTimestamp();
+
+              batch.set(roleRef, {
+                uid: UID,
+                role: ROLE,
+                schoolId,
+                status: 'approved',
+                approvedAt: now,
+                approvedBy: 'github-actions'
+              }, { merge: true });
+
+              if (ROLE === 'schooladmin') {
+                batch.set(db.collection('schools').doc(schoolId), {
+                  schoolId,
+                  name: SCHOOL_NAME,
+                  adminUid: UID,
+                  status: 'active',
+                  approvedAt: now
+                }, { merge: true });
+
+                // Create or complete request records so the app has a consistent audit trail.
+                batch.set(schoolRequestRef, {
+                  uid: UID,
+                  email: user.email || '',
+                  schoolName: SCHOOL_NAME,
+                  status: 'approved',
+                  schoolId,
+                  reviewedAt: now,
+                  reviewedBy: 'github-actions'
+                }, { merge: true });
+
+                batch.set(requestRef, {
+                  uid: UID,
+                  email: user.email || '',
+                  requestedRole: 'schooladmin',
+                  schoolName: SCHOOL_NAME,
+                  status: 'approved',
+                  schoolId,
+                  reviewedAt: now,
+                  reviewedBy: 'github-actions',
+                  reviewMethod: 'github-actions'
+                }, { merge: true });
+              } else {
+                batch.set(requestRef, {
+                  status: 'approved',
+                  approvedRole: ROLE,
+                  schoolId,
+                  reviewedAt: now,
+                  reviewedBy: 'github-actions',
+                  reviewMethod: 'github-actions'
+                }, { merge: true });
+              }
+
+              await batch.commit();
+
+              // Update custom claims only after Firestore's authoritative records commit.
+              const updatedClaims = { ...claims, role: ROLE, schoolId };
+              await admin.auth().setCustomUserClaims(UID, updatedClaims);
+
+              console.log(`SUCCESS: Approved ${UID} as ${ROLE}; schoolId=${schoolId}.`);
+              console.log('The user must sign out and sign in again to refresh their ID token.');
+            } finally {
+              await admin.app().delete();
+            }
+          }
+
+          main().catch(error => {
+            console.error('APPROVAL FAILED:', error);
+            process.exitCode = 1;
+          });
+          NODE
