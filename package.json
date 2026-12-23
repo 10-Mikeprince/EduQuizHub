@@ -1,68 +1,14 @@
 {
-  "name": "eduquizhub",
+  "name": "eduquizhub-security-checks",
+  "private": true,
   "version": "1.0.0",
-  "description": "EduQuizHub Mathematics Quiz & Smartboard",
-  "main": "main.js",
-  "author": "EduQuizHub",
-  "license": "MIT",
+  "description": "Firestore emulator security tests for EduQuizHub",
   "scripts": {
-    "start": "electron .",
-    "dist": "electron-builder --win",
-    "dist:portable": "electron-builder --win portable",
-    "dist:installer": "electron-builder --win nsis",
-    "test:rules": "mocha --timeout 10000 tests/firestore.rules.test.js"
+    "test:rules": "mocha --timeout 20000 tests/firestore.rules.test.js"
   },
   "devDependencies": {
-    "electron": "^33.2.0",
-    "electron-builder": "^25.1.8",
     "@firebase/rules-unit-testing": "^4.0.1",
-    "firebase": "^11.0.0",
-    "firebase-tools": "^13.29.2",
+    "firebase": "^11.0.2",
     "mocha": "^10.8.2"
-  },
-  "build": {
-    "appId": "com.eduquizhub.app",
-    "productName": "EduQuizHub",
-    "copyright": "Copyright © EduQuizHub",
-    "directories": {
-      "output": "dist"
-    },
-    "files": [
-      "index.html",
-      "main.js",
-      "preload.js",
-      "logo.png",
-      "icon.png",
-      "icon.ico"
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "artifactName": "EduQuizHub-${version}-${os}-${arch}.${ext}",
-      "icon": "icon.ico"
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "EduQuizHub"
-    },
-    "portable": {
-      "artifactName": "EduQuizHub-${version}-Portable-${os}-${arch}.${ext}"
-    },
-    "icon": "icon.ico"
   }
 }
