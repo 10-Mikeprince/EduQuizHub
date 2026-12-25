@@ -6354,11 +6354,11 @@ document.addEventListener('DOMContentLoaded',()=>{const b=document.getElementByI
  function updateComposerAccess(){
    const role=eqhRole,composer=updatesComposer,select=$('eqhUpdateAudience');
    if(!composer)return;
-   const canPublish=['teacher','schooladmin','superadmin'].includes(role);
+   const canPublish=['teacher','schooladmin','coordinator','superadmin'].includes(role);
    composer.hidden=!canPublish;
    
    if(role==='teacher'){select.innerHTML='<option value="students">Students</option>';select.disabled=true;}
-   else if(role==='schooladmin'){select.innerHTML='<option value="teachers">Teachers</option>';select.disabled=true;}
+   else if(role==='schooladmin'||role==='coordinator'){select.innerHTML='<option value="teachers">Teachers</option>';select.disabled=true;}
    else if(role==='superadmin'){select.innerHTML='<option value="all">Everyone</option><option value="students">Students</option><option value="teachers">Teachers</option>';select.disabled=false;}
  }
  async function loadRoleUpdates(){
@@ -6372,7 +6372,7 @@ document.addEventListener('DOMContentLoaded',()=>{const b=document.getElementByI
      }else{
        const targets=role==='student'?['all','students']:['all','teachers'];
        for(const target of targets) addSnapshot(await collection.where('targetRole','==',target).limit(60).get());
-       if(role==='schooladmin'||role==='teacher') addSnapshot(await collection.where('authorUid','==',auth.currentUser.uid).limit(60).get());
+       if(role==='schooladmin'||role==='coordinator'||role==='teacher') addSnapshot(await collection.where('authorUid','==',auth.currentUser.uid).limit(60).get());
      }
      const rows=Array.from(docs.values());
      rows.sort((a,b)=>{const at=a.createdAt&&a.createdAt.toMillis?a.createdAt.toMillis():0,bt=b.createdAt&&b.createdAt.toMillis?b.createdAt.toMillis():0;return bt-at;});
@@ -6399,7 +6399,7 @@ document.addEventListener('DOMContentLoaded',()=>{const b=document.getElementByI
      else {
        const targets=role==='student'?['all','students']:['all','teachers'];
        for(const target of targets)addSnapshot(await collection.where('targetRole','==',target).limit(30).get());
-       if(role==='teacher'||role==='schooladmin')addSnapshot(await collection.where('authorUid','==',user.uid).limit(30).get());
+       if(role==='teacher'||role==='schooladmin'||role==='coordinator')addSnapshot(await collection.where('authorUid','==',user.uid).limit(30).get());
      }
    }catch(err){errors.push(err&&err.code==='permission-denied'?'Announcement access is blocked by Firestore rules.':'Announcements could not be loaded.');}
    const updates=Array.from(docs.values()).sort((a,b)=>{const at=a.createdAt&&a.createdAt.toMillis?a.createdAt.toMillis():0,bt=b.createdAt&&b.createdAt.toMillis?b.createdAt.toMillis():0;return bt-at;}).slice(0,8).map(row=>({title:String(row.title||'EduQuizHub update'),message:String(row.message||''),authorRole:String(row.authorRole||'EduQuizHub'),date:row.createdAt&&row.createdAt.toDate?row.createdAt.toDate().toLocaleString():'Recently published'}));
@@ -6471,7 +6471,7 @@ document.addEventListener('DOMContentLoaded',()=>{const b=document.getElementByI
        swPanel.querySelectorAll('[data-preview-url]').forEach(btn=>btn.addEventListener('click',()=>swOpenPreview(btn.dataset.previewUrl,btn.dataset.previewType,btn.dataset.previewTitle)));
        const form=swPanel.querySelector('#eqhSwResourceForm');if(form)form.addEventListener('submit',async e=>{e.preventDefault();const u=swUser();if(!u||!swCanManage())return;const title=swPanel.querySelector('#eqhSwResourceTitle').value.trim(),subject=swPanel.querySelector('#eqhSwResourceSubject').value.trim(),description=swPanel.querySelector('#eqhSwResourceDesc').value.trim(),rawUrl=swPanel.querySelector('#eqhSwResourceUrl').value.trim(),fileType=swPanel.querySelector('#eqhSwResourceType').value;let parsed;try{parsed=new URL(rawUrl);}catch(err){swMsg('Enter a valid sharing link beginning with https://.');return;}if(parsed.protocol!=='https:'){swMsg('For safety, only HTTPS teaching-resource links are accepted.');return;}if(!title||!subject)return;const submit=form.querySelector('button[type=submit]');submit.disabled=true;swMsg('Publishing teaching-resource link…');try{await swAdd('eqhTeachingResources',{title,subject,description,fileName:title,fileType,downloadURL:parsed.href,resourceUrl:parsed.href,teacherUid:u.uid,teacherName:u.displayName||u.email||'Teacher',authorRole:swRole(),hosting:'external-link',createdAt:firebase.firestore.FieldValue.serverTimestamp()});swMsg('Teaching-resource link published successfully.');await swLoad();}catch(err){swMsg(err&&err.code==='permission-denied'?'Firestore rules blocked resource publishing. The eqhTeachingResources collection needs secure approved-staff publishing rules.':'The resource link could not be published. Check your connection and try again.');}finally{if(submit)submit.disabled=false;}});
      }else if(swTab==='review'){
-       if(!['teacher','schooladmin','superadmin'].includes(swRole())){swPanel.innerHTML='<p class="eqh-sw-muted">This section is available to approved teaching and school-management accounts.</p>';return;}
+       if(!['teacher','schooladmin','coordinator','superadmin'].includes(swRole())){swPanel.innerHTML='<p class="eqh-sw-muted">This section is available to approved teaching and school-management accounts.</p>';return;}
        const rows=[];
        // Teachers only review work for assignments they created. This query is
        // deliberately scoped so Firestore rules can enforce assignment ownership.
@@ -6539,24 +6539,24 @@ document.addEventListener('DOMContentLoaded',()=>{const b=document.getElementByI
      swMsg('Workspace loaded.');
    }catch(err){swPanel.innerHTML='<section class="eqh-sw-card"><h3>Workspace data unavailable</h3><p class="eqh-sw-muted">The requested records could not be read. Check Firestore collection permissions and indexes. No sample records are being displayed.</p></section>';swMsg(err&&err.code==='permission-denied'?'Firestore rules currently block this workspace.':'Could not load workspace data.');}
  }
- function swUpdateTabs(){const manageTab=schoolWorkspace.querySelector('[data-manage-only]');if(manageTab)manageTab.hidden=!['teacher','schooladmin','superadmin'].includes(swRole());schoolWorkspace.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===swTab));}
+ function swUpdateTabs(){const manageTab=schoolWorkspace.querySelector('[data-manage-only]');if(manageTab)manageTab.hidden=!['teacher','schooladmin','coordinator','superadmin'].includes(swRole());schoolWorkspace.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===swTab));}
  window.eduQuizHubOpenSchoolWorkspace=(tab='classes')=>{const allowed=['classes','assignments','resources','mywork','reports','timetable','attendance','certificates','review'];swTab=allowed.includes(tab)?tab:'classes';schoolWorkspace.classList.add('open');swUpdateTabs();swLoad();};
  schoolWorkspace.querySelector('#eqhSwClose').addEventListener('click',()=>schoolWorkspace.classList.remove('open'));
  schoolWorkspace.addEventListener('click',e=>{if(e.target===schoolWorkspace)schoolWorkspace.classList.remove('open');});
  schoolWorkspace.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>{if(b.hidden)return;swTab=b.dataset.tab;swUpdateTabs();swLoad();}));
  // ===== End School Workspace =====
 
- $('eqhUpdatesButton').addEventListener('click',()=>window.eduQuizHubOpenUpdates(['teacher','schooladmin','superadmin'].includes(eqhRole)));
+ $('eqhUpdatesButton').addEventListener('click',()=>window.eduQuizHubOpenUpdates(['teacher','schooladmin','coordinator','superadmin'].includes(eqhRole)));
  $('eqhUpdatesClose').addEventListener('click',()=>{updatesModal.hidden=true;updatesModal.style.display='none';});
  updatesModal.addEventListener('click',e=>{if(e.target===updatesModal){updatesModal.hidden=true;updatesModal.style.display='none';}});
  $('eqhUpdateAudience').addEventListener('change',updateComposerAccess);
  $('eqhUpdatePublish').addEventListener('click',async()=>{
    const user=auth&&auth.currentUser,role=eqhRole,title=updateText($('eqhUpdateTitle').value),message=updateText($('eqhUpdateMessage').value),target=$('eqhUpdateAudience').value;
-   if(!user||user.isAnonymous||!['teacher','schooladmin','superadmin'].includes(role)){$('eqhUpdateStatus').textContent='You do not have permission to publish updates.';return;}
+   if(!user||user.isAnonymous||!['teacher','schooladmin','coordinator','superadmin'].includes(role)){$('eqhUpdateStatus').textContent='You do not have permission to publish updates.';return;}
    if(!title||!message){$('eqhUpdateStatus').textContent='Enter both a title and a message.';return;}
    if(title.length>120||message.length>5000){$('eqhUpdateStatus').textContent='The title or message is too long.';return;}
    if(role==='teacher'&&target!=='students'){$('eqhUpdateStatus').textContent='Teachers can publish student updates only.';return;}
-   if(role==='schooladmin'&&target!=='teachers'){$('eqhUpdateStatus').textContent='Coordinators can publish teacher updates only.';return;}
+   if((role==='schooladmin'||role==='coordinator')&&target!=='teachers'){$('eqhUpdateStatus').textContent='Coordinators can publish teacher updates only.';return;}
    if(role==='superadmin'&&!['all','students','teachers'].includes(target)){$('eqhUpdateStatus').textContent='Choose a valid audience.';return;}
    const publish=$('eqhUpdatePublish');publish.disabled=true;publish.textContent='Publishing…';$('eqhUpdateStatus').textContent='Sending update…';
    try{
@@ -6942,7 +6942,7 @@ document.addEventListener('DOMContentLoaded',()=>{const b=document.getElementByI
    if(role==='superadmin'){
      addCard('Platform control','Manage global configuration, account security, roles and platform-wide settings.',[{label:'Open Main Settings',run:openSettings}]);
      addCard('Announcements','Review updates and publish notices to permitted account groups.',[{label:'View & Publish Updates',run:()=>openUpdates(true)}]);
-     addCard('Account approvals','New School Administrator requests and exceptional role provisioning are approved through the protected GitHub Actions workflow. School Administrators approve Teachers and Students in their own school. This dashboard does not grant roles.',[{label:'Open GitHub Approval Workflow',run:()=>window.open('https://github.com/10-Mikeprince/EduQuizHub/actions/workflows/account-approval.yml','_blank','noopener'),secondary:true}]);
+     addCard('Account approvals','New School Administrator requests and exceptional role provisioning are approved through the protected GitHub Actions workflow. School Administrators approve Teachers and Students in their own school. This dashboard does not grant roles.',[{label:'Open GitHub Approval Workflow',run:()=>window.open('https://github.com/10-Mikeprince/EduQuizHub/actions/workflows/EduQuizHub-account-approval-corrected.yml','_blank','noopener'),secondary:true}]);
      addCard('System oversight','Review platform access, protect role assignments and keep the published Firestore rules aligned with the features in use.',[]);
      addCard('Account profile','Check the signed-in administrator identity and update the display name stored on the account.',[{label:'Open Account & Profile',run:()=>openSettings('Account')}]);
      addCard('Quiz configuration','Review quiz questions, timing, scoring, appearance and the teaching tools available in Settings.',[{label:'Open Quiz Settings',run:openSettings,secondary:true}]);
